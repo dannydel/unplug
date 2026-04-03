@@ -1,0 +1,690 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# unplug — Interactive TUI for managing processes listening on TCP ports
+# Cross-platform: macOS (lsof) + Linux (ss with lsof fallback)
+# Compatible with Bash 3.2+ (no associative arrays, no mapfile)
+
+VERSION="1.0.0"
+
+# ─── Constants & Colors ──────────────────────────────────────────────────────
+
+C_RESET='\033[0m'
+C_BOLD='\033[1m'
+C_DIM='\033[2m'
+C_INVERSE='\033[7m'
+C_RED='\033[31m'
+C_GREEN='\033[32m'
+C_YELLOW='\033[33m'
+C_CYAN='\033[36m'
+C_WHITE='\033[37m'
+C_BG_BLUE='\033[44m'
+
+# ─── Global State ────────────────────────────────────────────────────────────
+
+PLATFORM=""
+PORTS=()
+PIDS=()
+COMMANDS=()
+USERS=()
+SELECTED=()
+
+CURSOR_POS=0
+SCROLL_OFFSET=0
+TERM_ROWS=0
+TERM_COLS=0
+TABLE_START_ROW=4
+STATUS_MSG=""
+NEEDS_REDRAW=1
+IS_ROOT=0
+ORIGINAL_STTY=""
+
+# ─── Usage / Help ────────────────────────────────────────────────────────────
+
+show_help() {
+    cat <<'EOF'
+unplug — Interactive TUI for managing processes on TCP ports
+
+Usage: unplug [OPTIONS]
+
+Options:
+  -h, --help      Show this help message
+  -v, --version   Show version
+
+Keybindings:
+  Up/Down     Navigate process list
+  Space       Toggle selection on current row
+  a           Toggle select all
+  k           Kill selected processes (SIGTERM)
+  K           Force kill selected processes (SIGKILL)
+  r           Refresh process list
+  q / Esc     Quit
+
+Run with sudo to see all processes (not just your own).
+EOF
+    exit 0
+}
+
+show_version() {
+    printf "unplug %s\n" "$VERSION"
+    exit 0
+}
+
+# ─── Argument Parsing ────────────────────────────────────────────────────────
+
+for arg in "$@"; do
+    case "$arg" in
+        -h|--help)    show_help ;;
+        -v|--version) show_version ;;
+        *)            printf "Unknown option: %s\nTry 'unplug --help'\n" "$arg" >&2; exit 1 ;;
+    esac
+done
+
+# ─── Platform Detection ──────────────────────────────────────────────────────
+
+detect_platform() {
+    case "$(uname -s)" in
+        Darwin) PLATFORM="darwin" ;;
+        Linux)  PLATFORM="linux" ;;
+        *)      printf "Unsupported platform: %s\n" "$(uname -s)" >&2; exit 1 ;;
+    esac
+    if [[ $EUID -eq 0 ]]; then
+        IS_ROOT=1
+    fi
+}
+
+# ─── Port Discovery ──────────────────────────────────────────────────────────
+
+parse_lsof_output() {
+    local seen=" "
+    local cur_cmd="" cur_pid="" cur_user="" cur_port="" key
+    local field_type="" field_val=""
+
+    # Use lsof -F for reliable machine-parseable output
+    # Fields: c=command, p=pid, u=user, n=name (contains address:port)
+    while IFS= read -r line; do
+        [[ -z "$line" ]] && continue
+        field_type="${line:0:1}"
+        field_val="${line:1}"
+
+        case "$field_type" in
+            p) cur_pid="$field_val"; cur_cmd=""; cur_user="" ;;
+            c) cur_cmd="$field_val" ;;
+            u)
+                # lsof -F u gives UID; resolve to username
+                cur_user="$(id -un "$field_val" 2>/dev/null || echo "$field_val")"
+                ;;
+            n)
+                # Name field: *:8080, [::1]:8080, 127.0.0.1:8080, etc.
+                cur_port="${field_val##*:}"
+
+                # Skip non-numeric ports
+                case "$cur_port" in
+                    ''|*[!0-9]*) continue ;;
+                esac
+
+                # Deduplicate by pid:port
+                key="${cur_pid}:${cur_port}"
+                case "$seen" in
+                    *" ${key} "*) continue ;;
+                esac
+                seen="${seen}${key} "
+
+                PORTS+=("$cur_port")
+                PIDS+=("$cur_pid")
+                COMMANDS+=("$cur_cmd")
+                USERS+=("$cur_user")
+                ;;
+        esac
+    done <<< "$(lsof -iTCP -sTCP:LISTEN -nP -F pcun 2>/dev/null || true)"
+}
+
+parse_ss_output() {
+    local line local_addr port proc_field cmd pid user key
+    local seen=" "
+    local first=1
+
+    while IFS= read -r line; do
+        # Skip header
+        if [[ $first -eq 1 ]]; then
+            first=0
+            continue
+        fi
+
+        # Fields: State Recv-Q Send-Q Local-Addr:Port Peer-Addr:Port Process
+        # Use awk-like parsing since fields are whitespace-separated
+        local_addr="$(echo "$line" | awk '{print $4}')"
+        proc_field="$(echo "$line" | awk '{for(i=6;i<=NF;i++) printf "%s ", $i; print ""}')"
+
+        # Extract port from local address
+        port="${local_addr##*:}"
+        case "$port" in
+            ''|*[!0-9]*) continue ;;
+        esac
+
+        # Extract PID and command from process field
+        # Format: users:(("command",pid=1234,fd=25))
+        if [[ "$proc_field" == *"pid="* ]]; then
+            cmd="${proc_field#*((\"}"
+            cmd="${cmd%%\"*}"
+            pid="${proc_field#*pid=}"
+            pid="${pid%%,*}"
+            pid="${pid%%)*}"
+        else
+            cmd="unknown"
+            pid="?"
+        fi
+
+        # Skip if we couldn't get a numeric PID
+        case "$pid" in
+            ''|*[!0-9]*) continue ;;
+        esac
+
+        # Deduplicate
+        key="${pid}:${port}"
+        case "$seen" in
+            *" ${key} "*) continue ;;
+        esac
+        seen="${seen}${key} "
+
+        # Look up user from PID
+        user="$(ps -o user= -p "$pid" 2>/dev/null || echo "?")"
+        # Trim whitespace
+        user="${user## }"
+        user="${user%% }"
+
+        PORTS+=("$port")
+        PIDS+=("$pid")
+        COMMANDS+=("$cmd")
+        USERS+=("$user")
+    done <<< "$(ss -tlnp 2>/dev/null || true)"
+}
+
+refresh_processes() {
+    PORTS=()
+    PIDS=()
+    COMMANDS=()
+    USERS=()
+    SELECTED=()
+
+    if [[ "$PLATFORM" == "linux" ]] && command -v ss &>/dev/null; then
+        parse_ss_output
+    else
+        parse_lsof_output
+    fi
+
+    # Sort by port number — build index array, sort, reorder
+    local count=${#PORTS[@]}
+    if [[ $count -gt 0 ]]; then
+        local indices=()
+        local i
+        for (( i=0; i<count; i++ )); do
+            indices+=("$i")
+        done
+
+        # Simple insertion sort by port (fine for typical list sizes)
+        local j tmp
+        for (( i=1; i<count; i++ )); do
+            j=$i
+            while (( j > 0 )) && (( PORTS[indices[j-1]] > PORTS[indices[j]] )); do
+                tmp="${indices[j]}"
+                indices[j]="${indices[j-1]}"
+                indices[j-1]="$tmp"
+                (( j-- ))
+            done
+        done
+
+        # Reorder arrays based on sorted indices
+        local sorted_ports=() sorted_pids=() sorted_cmds=() sorted_users=()
+        for i in "${indices[@]}"; do
+            sorted_ports+=("${PORTS[i]}")
+            sorted_pids+=("${PIDS[i]}")
+            sorted_cmds+=("${COMMANDS[i]}")
+            sorted_users+=("${USERS[i]}")
+        done
+        PORTS=("${sorted_ports[@]}")
+        PIDS=("${sorted_pids[@]}")
+        COMMANDS=("${sorted_cmds[@]}")
+        USERS=("${sorted_users[@]}")
+    fi
+
+    # Initialize selection flags
+    for (( i=0; i<${#PIDS[@]}; i++ )); do
+        SELECTED+=(0)
+    done
+
+    # Clamp cursor
+    local max=${#PIDS[@]}
+    if [[ $max -eq 0 ]]; then
+        CURSOR_POS=0
+    elif (( CURSOR_POS >= max )); then
+        CURSOR_POS=$((max - 1))
+    fi
+    SCROLL_OFFSET=0
+}
+
+# ─── Terminal Setup / Teardown ────────────────────────────────────────────────
+
+update_term_size() {
+    TERM_ROWS=$(tput lines)
+    TERM_COLS=$(tput cols)
+}
+
+setup_terminal() {
+    ORIGINAL_STTY="$(stty -g)"
+    tput smcup            # alternate screen buffer
+    printf '\033[?25l'    # hide cursor
+    stty -echo raw        # raw mode, no echo
+    update_term_size
+}
+
+restore_terminal() {
+    printf '\033[?25l'     # ensure cursor operations are clean
+    printf '\033[?25h'     # show cursor
+    tput rmcup 2>/dev/null || true  # restore main screen
+    if [[ -n "$ORIGINAL_STTY" ]]; then
+        stty "$ORIGINAL_STTY" 2>/dev/null || stty sane 2>/dev/null || true
+    else
+        stty sane 2>/dev/null || true
+    fi
+}
+
+# ─── TUI Rendering ───────────────────────────────────────────────────────────
+
+pad_right() {
+    local str="$1"
+    local width="$2"
+    local len=${#str}
+    if (( len >= width )); then
+        printf "%s" "${str:0:width}"
+    else
+        printf "%s" "$str"
+        local pad=$((width - len))
+        printf "%${pad}s" ""
+    fi
+}
+
+render_header() {
+    local count=${#PIDS[@]}
+    local title="unplug v${VERSION}"
+    local right="${count} listening process"
+    if [[ $count -ne 1 ]]; then
+        right="${right}es"
+    fi
+    if [[ $IS_ROOT -eq 0 ]]; then
+        right="${right}  (run with sudo for all)"
+    fi
+
+    local left_len=${#title}
+    local right_len=${#right}
+    local pad=$((TERM_COLS - left_len - right_len))
+    if (( pad < 1 )); then pad=1; fi
+
+    printf '\033[1;1H'
+    printf "${C_BOLD}${C_INVERSE}${C_WHITE}"
+    printf " %s" "$title"
+    printf "%${pad}s" ""
+    printf "%s " "$right"
+    printf "${C_RESET}"
+}
+
+render_table() {
+    local count=${#PIDS[@]}
+    local visible_rows=$((TERM_ROWS - TABLE_START_ROW - 3))
+    if (( visible_rows < 1 )); then visible_rows=1; fi
+
+    # Column widths
+    local col_sel=5
+    local col_port=8
+    local col_pid=9
+    local col_user=16
+    local col_cmd=$((TERM_COLS - col_sel - col_port - col_pid - col_user - 2))
+    if (( col_cmd < 10 )); then col_cmd=10; fi
+
+    # Column headers
+    printf '\033[3;1H'
+    printf "${C_CYAN}${C_BOLD}"
+    printf " "
+    pad_right "SEL" $col_sel
+    pad_right "PORT" $col_port
+    pad_right "PID" $col_pid
+    pad_right "COMMAND" $col_cmd
+    pad_right "USER" $col_user
+    printf "${C_RESET}"
+
+    # Empty state
+    if [[ $count -eq 0 ]]; then
+        local msg="No listening TCP processes found."
+        local msg_len=${#msg}
+        local row=$(( TABLE_START_ROW + visible_rows / 2 ))
+        local col=$(( (TERM_COLS - msg_len) / 2 ))
+        if (( col < 1 )); then col=1; fi
+        printf "\033[${row};${col}H"
+        printf "${C_DIM}%s${C_RESET}" "$msg"
+        # Clear remaining rows
+        local r
+        for (( r=TABLE_START_ROW; r<TABLE_START_ROW+visible_rows; r++ )); do
+            if (( r != row )); then
+                printf "\033[${r};1H"
+                printf "%${TERM_COLS}s" ""
+            fi
+        done
+        return
+    fi
+
+    # Process rows
+    local end=$((SCROLL_OFFSET + visible_rows))
+    if (( end > count )); then end=$count; fi
+
+    local row=$TABLE_START_ROW
+    local i
+    for (( i=SCROLL_OFFSET; i<end; i++ )); do
+        printf "\033[${row};1H"
+
+        # Selection marker
+        local sel_marker="[ ]"
+        local sel_color=""
+        if [[ "${SELECTED[$i]}" -eq 1 ]]; then
+            sel_marker="[x]"
+            sel_color="${C_GREEN}"
+        fi
+
+        # Highlight if cursor is on this row
+        if (( i == CURSOR_POS )); then
+            printf "${C_INVERSE}"
+        fi
+
+        printf " ${sel_color}"
+        pad_right "$sel_marker" $col_sel
+        if (( i == CURSOR_POS )); then
+            printf "${C_INVERSE}"
+        else
+            printf "${C_RESET}"
+            if [[ "${SELECTED[$i]}" -eq 1 ]]; then
+                printf "${C_GREEN}"
+            fi
+        fi
+
+        pad_right "${PORTS[$i]}" $col_port
+        pad_right "${PIDS[$i]}" $col_pid
+        pad_right "${COMMANDS[$i]}" $col_cmd
+        pad_right "${USERS[$i]}" $col_user
+
+        printf "${C_RESET}"
+
+        # Clear rest of line
+        printf '\033[K'
+        (( row++ ))
+    done
+
+    # Clear any leftover rows from previous render
+    local max_row=$((TABLE_START_ROW + visible_rows))
+    while (( row < max_row )); do
+        printf "\033[${row};1H"
+        printf '\033[K'
+        (( row++ ))
+    done
+
+    # Scroll indicators
+    if (( SCROLL_OFFSET > 0 )); then
+        printf "\033[${TABLE_START_ROW};${TERM_COLS}H"
+        printf "${C_DIM}^${C_RESET}"
+    fi
+    if (( end < count )); then
+        local last_vis_row=$((TABLE_START_ROW + visible_rows - 1))
+        printf "\033[${last_vis_row};${TERM_COLS}H"
+        printf "${C_DIM}v${C_RESET}"
+    fi
+}
+
+render_footer() {
+    # Status message line
+    local status_row=$((TERM_ROWS - 1))
+    printf "\033[${status_row};1H"
+    printf '\033[K'
+    if [[ -n "$STATUS_MSG" ]]; then
+        printf " ${C_YELLOW}%s${C_RESET}" "$STATUS_MSG"
+    fi
+
+    # Keybinding bar
+    local bar_row=$TERM_ROWS
+    printf "\033[${bar_row};1H"
+    printf "${C_INVERSE}${C_WHITE}"
+    local keys=" Up/Down:Navigate  Space:Select  a:All  k:Kill  K:Force  r:Refresh  q:Quit "
+    local keys_len=${#keys}
+    local pad=$((TERM_COLS - keys_len))
+    if (( pad < 0 )); then
+        # Truncate if terminal is too narrow
+        printf "%s" "${keys:0:$TERM_COLS}"
+    else
+        printf "%s%${pad}s" "$keys" ""
+    fi
+    printf "${C_RESET}"
+}
+
+render() {
+    printf '\033[2J'  # clear screen
+    render_header
+    render_table
+    render_footer
+}
+
+# ─── Scroll Management ───────────────────────────────────────────────────────
+
+adjust_scroll() {
+    local visible_rows=$((TERM_ROWS - TABLE_START_ROW - 3))
+    if (( visible_rows < 1 )); then visible_rows=1; fi
+
+    if (( CURSOR_POS < SCROLL_OFFSET )); then
+        SCROLL_OFFSET=$CURSOR_POS
+    elif (( CURSOR_POS > SCROLL_OFFSET + visible_rows - 1 )); then
+        SCROLL_OFFSET=$((CURSOR_POS - visible_rows + 1))
+    fi
+}
+
+# ─── Input Handling ───────────────────────────────────────────────────────────
+
+read_key() {
+    local key
+    IFS= read -rsn1 key 2>/dev/null || return 1
+
+    if [[ "$key" == $'\033' ]]; then
+        local seq
+        # Use integer timeout (Bash 3.2 doesn't support fractional -t values)
+        # Arrow key bytes arrive as a burst so 1s is instant in practice;
+        # only a bare Escape press waits the full second.
+        IFS= read -rsn1 -t 1 seq 2>/dev/null || { echo "ESC"; return; }
+        if [[ "$seq" == "[" ]]; then
+            IFS= read -rsn1 -t 1 seq 2>/dev/null || { echo "ESC"; return; }
+            case "$seq" in
+                A) echo "UP" ;;
+                B) echo "DOWN" ;;
+                *) echo "UNKNOWN" ;;
+            esac
+        else
+            echo "ESC"
+        fi
+    else
+        echo "$key"
+    fi
+}
+
+move_cursor_up() {
+    if (( CURSOR_POS > 0 )); then
+        (( CURSOR_POS-- ))
+    fi
+    STATUS_MSG=""
+}
+
+move_cursor_down() {
+    local max=${#PIDS[@]}
+    if (( max > 0 && CURSOR_POS < max - 1 )); then
+        (( CURSOR_POS++ ))
+    fi
+    STATUS_MSG=""
+}
+
+toggle_selection() {
+    local count=${#PIDS[@]}
+    if (( count == 0 )); then return; fi
+
+    if [[ "${SELECTED[$CURSOR_POS]}" -eq 0 ]]; then
+        SELECTED[$CURSOR_POS]=1
+    else
+        SELECTED[$CURSOR_POS]=0
+    fi
+    STATUS_MSG=""
+}
+
+toggle_all() {
+    local count=${#PIDS[@]}
+    if (( count == 0 )); then return; fi
+
+    # If any are unselected, select all; otherwise deselect all
+    local any_unselected=0
+    local i
+    for (( i=0; i<count; i++ )); do
+        if [[ "${SELECTED[$i]}" -eq 0 ]]; then
+            any_unselected=1
+            break
+        fi
+    done
+
+    local val=1
+    if [[ $any_unselected -eq 0 ]]; then
+        val=0
+    fi
+    for (( i=0; i<count; i++ )); do
+        SELECTED[$i]=$val
+    done
+    STATUS_MSG=""
+}
+
+# ─── Kill Logic ──────────────────────────────────────────────────────────────
+
+kill_selected() {
+    local signal="$1"
+    local count=${#PIDS[@]}
+    if (( count == 0 )); then
+        STATUS_MSG="No processes to kill"
+        return
+    fi
+
+    # Collect targets
+    local targets=()
+    local i
+    for (( i=0; i<count; i++ )); do
+        if [[ "${SELECTED[$i]}" -eq 1 ]]; then
+            targets+=("$i")
+        fi
+    done
+
+    # If nothing explicitly selected, use the highlighted row
+    if [[ ${#targets[@]} -eq 0 ]]; then
+        targets=("$CURSOR_POS")
+    fi
+
+    local num_targets=${#targets[@]}
+    local signal_name="SIGTERM"
+    if [[ "$signal" == "KILL" ]]; then
+        signal_name="SIGKILL"
+    fi
+
+    # Build confirmation message
+    local confirm_row=$((TERM_ROWS - 1))
+    printf "\033[${confirm_row};1H\033[K"
+    printf " ${C_YELLOW}${C_BOLD}Kill %d process(es) with %s?${C_RESET} " "$num_targets" "$signal_name"
+
+    # Show targets (up to 5)
+    local shown=0
+    local detail=""
+    for i in "${targets[@]}"; do
+        if (( shown >= 5 )); then
+            detail="${detail}, ...+$((num_targets - 5)) more"
+            break
+        fi
+        if [[ -n "$detail" ]]; then
+            detail="${detail}, "
+        fi
+        detail="${detail}${COMMANDS[$i]}:${PIDS[$i]}(:${PORTS[$i]})"
+        (( shown++ ))
+    done
+    printf "${C_DIM}[%s]${C_RESET} " "$detail"
+    printf "${C_BOLD}[y/N]${C_RESET} "
+
+    # Read confirmation
+    local confirm
+    IFS= read -rsn1 -t 30 confirm 2>/dev/null || confirm="n"
+
+    if [[ "$confirm" != "y" && "$confirm" != "Y" ]]; then
+        STATUS_MSG="Cancelled"
+        return
+    fi
+
+    # Execute kills
+    local killed=0
+    local failed=0
+    for i in "${targets[@]}"; do
+        local pid="${PIDS[$i]}"
+        if kill -"$signal" "$pid" 2>/dev/null; then
+            (( killed++ ))
+        else
+            (( failed++ ))
+        fi
+    done
+
+    # Report
+    if (( failed == 0 )); then
+        STATUS_MSG="Killed ${killed} process(es)"
+    else
+        STATUS_MSG="Killed ${killed}, failed ${failed} (permission denied?)"
+    fi
+
+    # Wait briefly then refresh
+    sleep 0.5
+    refresh_processes
+}
+
+# ─── Main ─────────────────────────────────────────────────────────────────────
+
+main() {
+    detect_platform
+
+    # Set traps BEFORE setup so cleanup runs even if setup is interrupted
+    trap restore_terminal EXIT
+    trap 'restore_terminal; exit 130' INT
+    trap 'restore_terminal; exit 143' TERM
+
+    setup_terminal
+
+    trap 'update_term_size; NEEDS_REDRAW=1' WINCH
+
+    refresh_processes
+
+    while true; do
+        if (( NEEDS_REDRAW )); then
+            adjust_scroll
+            render
+            NEEDS_REDRAW=0
+        fi
+
+        local key
+        key=$(read_key) || continue
+
+        case "$key" in
+            UP)     move_cursor_up ;;
+            DOWN)   move_cursor_down ;;
+            " ")    toggle_selection ;;
+            a)      toggle_all ;;
+            k)      kill_selected "TERM" ;;
+            K)      kill_selected "KILL" ;;
+            r)      refresh_processes; STATUS_MSG="List refreshed" ;;
+            q|ESC)  break ;;
+            *)      continue ;;
+        esac
+
+        NEEDS_REDRAW=1
+    done
+}
+
+main "$@"
